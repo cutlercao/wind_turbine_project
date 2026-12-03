@@ -1,0 +1,31 @@
+project:
+  type: manuscript
+  output-dir: _site
+  render:
+    - index.qmd
+
+manuscript:
+  article: index.qmd
+  meca-bundle: false
+  code-links:
+    - text: GitHub Repo
+      icon: github
+      href: https://github.com/cutlercao/wind_turbine_project
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-title: "On this page"
+    toc-depth: 2
+    number-sections: false
+    notebook-links: false
+    code-tools: false
+    code-fold: false
+    fig-cap-location: bottom
+    smooth-scroll: true
+
+execute:
+  echo: false
+  warning: false
+  message: false

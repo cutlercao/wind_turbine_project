@@ -1,0 +1,1871 @@
+---
+title: "Where the Wind Blows"
+subtitle: "Wind Turbines and Human Settlements in Northern and Northeastern China"
+author: "Jiaheng Cao"
+lang: en
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-title: "On this page"
+    toc-depth: 2
+    number-sections: false
+    code-tools: false
+    code-fold: false
+    fig-cap-location: bottom
+    smooth-scroll: true
+
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Seeing wind turbines across northern China made me wonder whether
+they are usually far from where people live. I studied this question
+in Inner Mongolia, Heilongjiang, Jilin, and Liaoning.
+
+My first-order spatial hypothesis was that turbine locations would
+have lower population density and greater distance to urban centres
+than random locations in the same region. I studied where turbines
+are located, not whether they change an area's future development.
+
+## Data and Methods
+
+I combined turbine records from COWTD with WorldPop population data,
+GHSL urban centre boundaries, and geoBoundaries provincial boundaries.
+
+I selected turbines first observed by 2020 to match the population
+and urban data. Of 20,128 candidate records, 635 fell outside the
+selected regional boundaries. I retained **19,493 turbines** and used
+the boundary polygons to assign them to regions.
+
+For each turbine, I calculated population density in its raster cell
+and the shortest distance to an urban centre polygon. A turbine
+inside an urban centre has a distance of zero. Nearby urban centres
+outside the study region were also considered.
+
+I ran **999 Monte Carlo simulations per region**, keeping the same
+number of points as observed turbines. Points were sampled uniformly
+by area within each region, restricted to valid population coverage.
+I compared population-density and urban-distance medians, using
+two-sided tests and a Holm adjustment for the eight comparisons.
+
+```{r}
+#| label: setup
+#| include: false
+
+library(tidyverse)
+library(sf)
+library(terra)
+
+sf_use_s2(TRUE)
+
+dir.create("outputs/figures", recursive = TRUE, showWarnings = FALSE)
+dir.create("outputs/tables", recursive = TRUE, showWarnings = FALSE)
+dir.create("outputs/maps", recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r}
+#| label: read-data
+#| include: false
+
+turbines <- read_csv(
+  "data/raw/COWTD.csv",
+  show_col_types = FALSE
+)
+
+provinces <- st_read(
+  "data/raw/geoBoundaries-CHN-ADM1.geojson",
+  quiet = TRUE
+)
+
+glimpse(turbines)
+
+provinces |>
+  st_drop_geometry() |>
+  select(shapeName) |>
+  as_tibble() |>
+  print(n = Inf)
+```
+
+```{r}
+#| label: study-area
+#| include: false
+
+study_area <- provinces |>
+  filter(
+    shapeName %in% c(
+      "Inner Mongolia Autonomous Region",
+      "Liaoning Province",
+      "Jilin Province",
+      "Heilongjiang Province"
+    )
+  )
+
+nrow(study_area)
+st_crs(study_area)
+st_is_valid(study_area)
+```
+
+```{r}
+#| label: check-turbines
+#| include: false
+
+# Select records using the province labels in the dataset
+regional_turbines <- turbines |>
+  filter(
+    province %in% c(
+      "neimenggu", "liaoning", "jilin", "heilongjiang"
+    )
+  )
+
+# Inspect observation years before filtering
+regional_turbines |>
+  count(year) |>
+  arrange(year)
+
+# Keep turbines first observed by 2020
+turbines_2020 <- regional_turbines |>
+  filter(!is.na(year), year <= 2020)
+
+# Check coordinates and duplicate records
+turbines_2020 |>
+  summarise(
+    n_turbines = n(),
+    missing_coordinates = sum(is.na(lon) | is.na(lat)),
+    invalid_coordinates = sum(
+      lon < -180 | lon > 180 | lat < -90 | lat > 90,
+      na.rm = TRUE
+    ),
+    missing_ids = sum(is.na(turbine_id)),
+    duplicate_ids = sum(duplicated(turbine_id)),
+    duplicate_coordinates = sum(duplicated(pick(lon, lat)))
+  )
+
+# Count turbines by province
+turbines_2020 |>
+  count(province, name = "n_turbines") |>
+  arrange(desc(n_turbines))
+```
+
+```{r}
+#| label: check-spatial-coverage
+#| include: false
+
+# Convert longitude and latitude into spatial points
+turbine_points <- st_as_sf(
+  turbines_2020,
+  coords = c("lon", "lat"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Match the boundary coordinate system to the turbine points
+study_area <- st_transform(study_area, st_crs(turbine_points))
+
+# Include points inside or on the boundaries
+turbine_points$inside_study_area <- lengths(
+  st_intersects(turbine_points, study_area)
+) > 0
+
+turbine_points |>
+  st_drop_geometry() |>
+  count(inside_study_area, name = "n_turbines")
+
+# Keep any outside points available for inspection
+outside_points <- turbine_points |>
+  filter(!inside_study_area)
+
+outside_points |>
+  st_drop_geometry() |>
+  select(turbine_id, province, lon, lat) |>
+  head(20)
+```
+
+```{r}
+#| label: inspect-outside-points
+#| include: false
+
+outside_points <- turbine_points |>
+  filter(!inside_study_area)
+
+# Count outside records by province
+outside_points |>
+  st_drop_geometry() |>
+  count(province, name = "n_outside")
+
+# Use geographic distances on longitude/latitude coordinates
+sf_use_s2(TRUE)
+
+study_boundary <- st_union(study_area)
+
+outside_points$distance_to_region_km <- as.numeric(
+  units::set_units(
+    st_distance(outside_points, study_boundary),
+    "km"
+  )
+)
+
+# Summarize how far the records are from the study area
+outside_points |>
+  st_drop_geometry() |>
+  summarise(
+    n_outside = n(),
+    within_1_km = sum(distance_to_region_km <= 1),
+    within_5_km = sum(distance_to_region_km <= 5),
+    within_10_km = sum(distance_to_region_km <= 10),
+    median_distance_km = median(distance_to_region_km),
+    max_distance_km = max(distance_to_region_km)
+  )
+
+# Inspect the ten most distant records
+outside_points |>
+  st_drop_geometry() |>
+  select(turbine_id, province, lon, lat, distance_to_region_km) |>
+  arrange(desc(distance_to_region_km)) |>
+  head(10)
+```
+
+```{r}
+#| label: define-analysis-sample
+#| include: false
+
+analysis_turbines <- turbine_points |>
+  filter(inside_study_area)
+
+# Link boundary names to readable region labels
+region_boundaries <- study_area |>
+  mutate(
+    region = recode(
+      shapeName,
+      "Inner Mongolia Autonomous Region" = "Inner Mongolia",
+      "Heilongjiang Province" = "Heilongjiang",
+      "Jilin Province" = "Jilin",
+      "Liaoning Province" = "Liaoning"
+    )
+  ) |>
+  select(region)
+
+# Assign each turbine to a region using polygon boundaries
+region_matches <- st_intersects(
+  analysis_turbines,
+  region_boundaries
+)
+
+# Check that each turbine matches exactly one region
+stopifnot(all(lengths(region_matches) == 1))
+
+analysis_turbines$region <- region_boundaries$region[
+  vapply(region_matches, function(x) x[1], integer(1))
+]
+
+# Use an equal-area projection for random sampling
+regions_equal_area <- st_transform(
+  region_boundaries,
+  6933
+)
+
+analysis_turbines |>
+  st_drop_geometry() |>
+  count(region, name = "n_turbines") |>
+  knitr::kable(col.names = c("Region", "Retained turbines"))
+```
+
+```{r}
+#| label: fig-turbine-locations
+#| include: false
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Retained turbine records first observed by 2020 within the study-area polygons."
+
+turbine_location_map <- ggplot() +
+  geom_sf(
+    data = study_area,
+    fill = "#EDF2F4",
+    color = "#87969E",
+    linewidth = 0.3
+  ) +
+  geom_sf(
+    data = analysis_turbines,
+    color = "#087E8B",
+    size = 0.25,
+    alpha = 0.5
+  ) +
+  labs(
+    title = "Wind Turbines in Northern and Northeastern China",
+    subtitle = "19,493 retained records first observed by 2020",
+    caption = "Sources: COWTD; geoBoundaries"
+  ) +
+  theme_minimal()
+
+turbine_location_map
+
+ggsave(
+  "outputs/figures/turbine_locations.png",
+  plot = turbine_location_map,
+  width = 10, height = 6,
+  units = "in", dpi = 300, bg = "white"
+)
+```
+
+```{r}
+#| label: check-population
+#| include: false
+
+population <- rast(
+  "data/raw/chn_ppp_2020_1km_Aggregated_UNadj.tif"
+)
+
+# Inspect dimensions, resolution, extent, and coordinate system
+population
+
+# Check population coverage at the retained turbine locations
+population_at_turbines <- terra::extract(
+  population,
+  terra::project(
+    terra::vect(analysis_turbines),
+    terra::crs(population)
+  ),
+  ID = FALSE
+)
+
+population_values <- population_at_turbines[[1]]
+
+tibble(
+  n_turbines = nrow(analysis_turbines),
+  missing_population = sum(is.na(population_values)),
+  negative_population = sum(population_values < 0, na.rm = TRUE),
+  zero_population = sum(population_values == 0, na.rm = TRUE)
+)
+
+summary(population_values)
+```
+
+```{r}
+#| label: check-urban-data
+#| include: false
+
+# Find the urban centre shapefile
+urban_files <- list.files(
+  "data/raw",
+  pattern = "\\.shp$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+urban_file <- urban_files[
+  grepl("GHS_SMOD_E2020.*UC", basename(urban_files))
+]
+
+print(urban_file)
+stopifnot(length(urban_file) == 1)
+
+# Read the polygons
+urban_centres <- st_read(
+  urban_file,
+  quiet = TRUE
+)
+
+# Inspect fields and coordinate system
+names(urban_centres)
+st_crs(urban_centres)
+
+# Check geometry quality
+urban_valid <- st_is_valid(urban_centres)
+
+tibble(
+  n_urban_centres = nrow(urban_centres),
+  empty_geometry = sum(st_is_empty(urban_centres)),
+  invalid_geometry = sum(!urban_valid, na.rm = TRUE),
+  unknown_validity = sum(is.na(urban_valid))
+)
+```
+
+```{r}
+#| label: prepare-urban-boundaries
+#| include: false
+
+# Repair geometries in the original coordinate system
+urban_centres_clean <- st_make_valid(urban_centres)
+
+# Match the turbine coordinate system
+urban_centres_clean <- st_transform(
+  urban_centres_clean,
+  st_crs(analysis_turbines)
+)
+
+# Check again after transformation
+urban_valid_after <- st_is_valid(urban_centres_clean)
+
+tibble(
+  n_urban_centres = nrow(urban_centres_clean),
+  empty_geometry = sum(st_is_empty(urban_centres_clean)),
+  invalid_geometry = sum(!urban_valid_after, na.rm = TRUE),
+  unknown_validity = sum(is.na(urban_valid_after))
+)
+
+# Inspect geometry types and available fields
+table(st_geometry_type(urban_centres_clean))
+names(urban_centres_clean)
+```
+
+```{r}
+#| label: turbine-urban-distance
+#| include: false
+
+# Use spherical calculations for longitude/latitude coordinates
+sf_use_s2(TRUE)
+
+# Identify the nearest urban polygon for each turbine
+nearest_urban <- st_nearest_feature(
+  analysis_turbines,
+  urban_centres_clean
+)
+
+# Calculate one distance per turbine
+urban_distances <- st_distance(
+  analysis_turbines,
+  urban_centres_clean[nearest_urban, ],
+  by_element = TRUE
+)
+
+# Attach results to the analysis data
+analysis_turbines$urban_distance_km <- as.numeric(
+  units::set_units(urban_distances, "km")
+)
+
+analysis_turbines$nearest_urban_id <-
+  urban_centres_clean$ID_UC_G0[nearest_urban]
+
+# Check and summarize the distances
+analysis_turbines |>
+  st_drop_geometry() |>
+  summarise(
+    n_turbines = n(),
+    missing_distance = sum(is.na(urban_distance_km)),
+    inside_urban_centre = sum(urban_distance_km == 0, na.rm = TRUE),
+    median_distance_km = median(urban_distance_km, na.rm = TRUE),
+    mean_distance_km = mean(urban_distance_km, na.rm = TRUE),
+    max_distance_km = max(urban_distance_km, na.rm = TRUE)
+  )
+
+# Compare distances using polygon-based regions
+analysis_turbines |>
+  st_drop_geometry() |>
+  group_by(region) |>
+  summarise(
+    n_turbines = n(),
+    median_distance_km = median(urban_distance_km, na.rm = TRUE),
+    mean_distance_km = mean(urban_distance_km, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: turbine-population-density
+#| include: false
+
+# Crop to the study area's bounding box to reduce computation
+study_area_population_crs <- terra::project(
+  terra::vect(study_area),
+  terra::crs(population)
+)
+
+population_crop <- terra::crop(
+  population,
+  study_area_population_crs
+)
+
+# Calculate cell areas and population density
+cell_area_km2 <- terra::cellSize(
+  population_crop,
+  unit = "km"
+)
+
+population_density <- population_crop / cell_area_km2
+names(population_density) <- "people_per_km2"
+
+# Extract density at each turbine location
+density_at_turbines <- terra::extract(
+  population_density,
+  terra::project(
+    terra::vect(analysis_turbines),
+    terra::crs(population_density)
+  ),
+  ID = FALSE
+)
+
+analysis_turbines$population_density <-
+  density_at_turbines$people_per_km2
+
+# Check values and summarize density
+analysis_turbines |>
+  st_drop_geometry() |>
+  summarise(
+    n_turbines = n(),
+    missing_density = sum(is.na(population_density)),
+    median_people_per_km2 = median(
+      population_density, na.rm = TRUE
+    ),
+    mean_people_per_km2 = mean(
+      population_density, na.rm = TRUE
+    ),
+    max_people_per_km2 = max(
+      population_density, na.rm = TRUE
+    )
+  )
+
+# Compare density using polygon-based regions
+analysis_turbines |>
+  st_drop_geometry() |>
+  group_by(region) |>
+  summarise(
+    n_turbines = n(),
+    median_people_per_km2 = median(
+      population_density, na.rm = TRUE
+    ),
+    mean_people_per_km2 = mean(
+      population_density, na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: prepare-summary-plots
+#| include: false
+
+turbine_summary_data <- analysis_turbines |>
+  st_drop_geometry() |>
+  mutate(
+    region = factor(
+      region,
+      levels = c("Inner Mongolia", "Heilongjiang", "Jilin", "Liaoning")
+    )
+  )
+```
+
+```{r}
+#| label: fig-population-by-region
+#| include: false
+#| fig-width: 9
+#| fig-height: 5
+#| fig-cap: "Population density in the grid cells containing turbines. Values are displayed as log10(density + 1), which retains zero values."
+
+population_region_plot <- ggplot(
+  turbine_summary_data,
+  aes(x = region, y = log10(population_density + 1))
+) +
+  geom_boxplot(
+    fill = "#87C8C2",
+    outlier.alpha = 0.15,
+    outlier.size = 0.6
+  ) +
+  labs(
+    x = NULL,
+    y = "log10(population density + 1)",
+    title = "Population Density at Turbine Locations"
+  ) +
+  theme_minimal(base_size = 12)
+
+population_region_plot
+
+ggsave(
+  "outputs/figures/population_by_region.png",
+  plot = population_region_plot,
+  width = 9, height = 5,
+  units = "in", dpi = 300, bg = "white"
+)
+```
+
+```{r}
+#| label: fig-distance-by-region
+#| include: false
+#| fig-width: 9
+#| fig-height: 5
+#| fig-cap: "Distance from turbines to the nearest urban centre polygon, grouped by polygon-based regional assignments."
+
+distance_region_plot <- ggplot(
+  turbine_summary_data,
+  aes(x = region, y = urban_distance_km)
+) +
+  geom_boxplot(
+    fill = "#A8C8E8",
+    outlier.alpha = 0.15,
+    outlier.size = 0.6
+  ) +
+  labs(
+    x = NULL,
+    y = "Distance to nearest urban centre (km)",
+    title = "Urban Distance at Turbine Locations"
+  ) +
+  theme_minimal(base_size = 12)
+
+distance_region_plot
+
+ggsave(
+  "outputs/figures/urban_distance_by_region.png",
+  plot = distance_region_plot,
+  width = 9, height = 5,
+  units = "in", dpi = 300, bg = "white"
+)
+```
+
+```{r}
+#| label: generate-reference-points
+#| include: false
+
+set.seed(6750)
+
+reference_list <- vector(
+  "list",
+  nrow(regions_equal_area)
+)
+
+for (i in seq_len(nrow(regions_equal_area))) {
+
+  current_region <- regions_equal_area$region[i]
+
+  n_reference <- sum(
+    analysis_turbines$region == current_region
+  )
+
+  sampled_points <- st_sample(
+    regions_equal_area[i, ],
+    size = n_reference,
+    type = "random",
+    exact = TRUE
+  )
+
+  reference_list[[i]] <- st_sf(
+    region = rep(current_region, length(sampled_points)),
+    geometry = sampled_points
+  )
+}
+
+reference_points <- do.call(rbind, reference_list) |>
+  st_transform(st_crs(analysis_turbines))
+
+# Compare sample sizes
+bind_rows(
+  analysis_turbines |>
+    st_drop_geometry() |>
+    count(region, name = "n") |>
+    mutate(sample = "Turbines"),
+  reference_points |>
+    st_drop_geometry() |>
+    count(region, name = "n") |>
+    mutate(sample = "Random reference")
+) |>
+  pivot_wider(
+    names_from = sample,
+    values_from = n
+  )
+```
+
+```{r}
+#| label: replace-uncovered-reference-points
+#| include: false
+
+reference_points$population_density <- terra::extract(
+  population_density,
+  terra::project(
+    terra::vect(reference_points),
+    terra::crs(population_density)
+  ),
+  ID = FALSE
+)[[1]]
+
+set.seed(6751)
+
+for (i in seq_len(nrow(regions_equal_area))) {
+
+  current_region <- regions_equal_area$region[i]
+  attempts <- 0
+
+  repeat {
+
+    # Identify points needing replacement in this region
+    bad_rows <- which(
+      reference_points$region == current_region &
+        (
+          is.na(reference_points$population_density) |
+          reference_points$population_density < 0
+        )
+    )
+
+    if (length(bad_rows) == 0) break
+
+    attempts <- attempts + 1
+    if (attempts > 100) {
+      stop("Coverage replacement did not finish; inspect this region.")
+    }
+
+    # Draw replacement candidates uniformly within the region
+    candidates <- st_sample(
+      regions_equal_area[i, ],
+      size = length(bad_rows),
+      type = "random",
+      exact = TRUE
+    ) |>
+      st_transform(st_crs(reference_points))
+
+    candidate_density <- terra::extract(
+      population_density,
+      terra::project(
+        terra::vect(candidates),
+        terra::crs(population_density)
+      ),
+      ID = FALSE
+    )[[1]]
+
+    # Keep only candidates with valid population coverage
+    valid <- which(
+      !is.na(candidate_density) &
+        candidate_density >= 0
+    )
+
+    if (length(valid) > 0) {
+      rows_to_replace <- bad_rows[seq_along(valid)]
+
+      updated_geometry <- st_geometry(reference_points)
+      updated_geometry[rows_to_replace] <- candidates[valid]
+      st_geometry(reference_points) <- updated_geometry
+
+      reference_points$population_density[rows_to_replace] <-
+        candidate_density[valid]
+    }
+  }
+}
+```
+
+```{r}
+#| label: reference-point-measures
+#| include: false
+
+# Extract population density
+reference_population <- terra::extract(
+  population_density,
+  terra::project(
+    terra::vect(reference_points),
+    terra::crs(population_density)
+  ),
+  ID = FALSE
+)
+
+reference_points$population_density <-
+  reference_population$people_per_km2
+
+# Find the nearest urban centre
+sf_use_s2(TRUE)
+
+reference_nearest_urban <- st_nearest_feature(
+  reference_points,
+  urban_centres_clean
+)
+
+reference_distances <- st_distance(
+  reference_points,
+  urban_centres_clean[reference_nearest_urban, ],
+  by_element = TRUE
+)
+
+reference_points$urban_distance_km <- as.numeric(
+  units::set_units(reference_distances, "km")
+)
+
+# Check coverage before comparing the two samples
+reference_points |>
+  st_drop_geometry() |>
+  group_by(region) |>
+  summarise(
+    n_reference = n(),
+    missing_population = sum(is.na(population_density)),
+    negative_population = sum(
+      population_density < 0, na.rm = TRUE
+    ),
+    missing_distance = sum(is.na(urban_distance_km)),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: compare-reference-summaries
+#| include: false
+
+# Combine the two samples using the same regional definitions
+comparison_data <- bind_rows(
+  analysis_turbines |>
+    st_drop_geometry() |>
+    select(region, population_density, urban_distance_km) |>
+    mutate(sample = "Turbines"),
+
+  reference_points |>
+    st_drop_geometry() |>
+    select(region, population_density, urban_distance_km) |>
+    mutate(sample = "Random reference")
+)
+
+# Summarize each sample within each region
+comparison_summary <- comparison_data |>
+  group_by(region, sample) |>
+  summarise(
+    n = n(),
+    median_population_density = median(population_density),
+    median_urban_distance_km = median(urban_distance_km),
+    .groups = "drop"
+  )
+
+print(comparison_summary, n = Inf, width = Inf)
+
+# Calculate turbine-minus-reference differences
+comparison_differences <- comparison_summary |>
+  select(-n) |>
+  pivot_wider(
+    names_from = sample,
+    values_from = c(
+      median_population_density,
+      median_urban_distance_km
+    ),
+    names_sep = "__"
+  ) |>
+  transmute(
+    region,
+    population_difference =
+      median_population_density__Turbines -
+      `median_population_density__Random reference`,
+    distance_difference_km =
+      median_urban_distance_km__Turbines -
+      `median_urban_distance_km__Random reference`
+  )
+
+print(comparison_differences, width = Inf)
+```
+
+```{r}
+#| label: define-simulation-function
+#| include: false
+
+simulate_region <- function(region_index) {
+
+  region_polygon <- regions_equal_area[region_index, ]
+  region_name <- region_polygon$region
+
+  n_target <- sum(analysis_turbines$region == region_name)
+
+  accepted_points <- list()
+  accepted_density <- numeric(0)
+  attempts <- 0
+
+  # Keep sampling until the required number has valid coverage
+  while (length(accepted_density) < n_target) {
+
+    attempts <- attempts + 1
+    if (attempts > 100) {
+      stop("Sampling did not finish for ", region_name)
+    }
+
+    n_needed <- n_target - length(accepted_density)
+
+    candidates <- st_sample(
+      region_polygon,
+      size = n_needed,
+      type = "random",
+      exact = TRUE
+    ) |>
+      st_transform(st_crs(analysis_turbines))
+
+    density_values <- terra::extract(
+      population_density,
+      terra::project(
+        terra::vect(candidates),
+        terra::crs(population_density)
+      ),
+      ID = FALSE
+    )[[1]]
+
+    valid <- which(
+      is.finite(density_values) & density_values >= 0
+    )
+
+    if (length(valid) > 0) {
+      accepted_points[[length(accepted_points) + 1]] <-
+        candidates[valid]
+
+      accepted_density <- c(
+        accepted_density,
+        density_values[valid]
+      )
+    }
+  }
+
+  simulated_points <- do.call(c, accepted_points)
+
+  # Calculate distance to the nearest urban polygon
+  nearest_city <- st_nearest_feature(
+    simulated_points,
+    urban_centres_clean
+  )
+
+  distances <- st_distance(
+    simulated_points,
+    st_geometry(urban_centres_clean)[nearest_city],
+    by_element = TRUE
+  )
+
+  distance_km <- as.numeric(
+    units::set_units(distances, "km")
+  )
+
+  stopifnot(
+    length(accepted_density) == n_target,
+    all(is.finite(distance_km))
+  )
+
+  tibble(
+    region = region_name,
+    n = n_target,
+    median_population_density = median(accepted_density),
+    median_urban_distance_km = median(distance_km)
+  )
+}
+```
+
+```{r}
+#| label: pilot-simulations
+#| include: false
+#| eval: false
+#| echo: false
+
+sf_use_s2(TRUE)
+set.seed(6752)
+
+pilot_start <- Sys.time()
+pilot_results <- vector("list", 3)
+
+for (simulation_id in seq_len(3)) {
+
+  regional_results <- vector(
+    "list",
+    nrow(regions_equal_area)
+  )
+
+  for (i in seq_len(nrow(regions_equal_area))) {
+    regional_results[[i]] <- simulate_region(i)
+  }
+
+  pilot_results[[simulation_id]] <- bind_rows(
+    regional_results
+  ) |>
+    mutate(simulation = simulation_id)
+
+  cat("Completed pilot simulation", simulation_id, "of 3\n")
+}
+
+pilot_results <- bind_rows(pilot_results)
+
+pilot_seconds <- as.numeric(
+  difftime(Sys.time(), pilot_start, units = "secs")
+)
+
+print(pilot_results, n = Inf, width = Inf)
+
+tibble(
+  pilot_runtime_seconds = pilot_seconds,
+  estimated_999_runtime_minutes = pilot_seconds / 3 * 999 / 60
+)
+```
+
+```{r}
+#| label: run-monte-carlo
+#| include: false
+#| eval: false
+
+# Run this block manually; do not rerun it during report rendering
+sf_use_s2(TRUE)
+set.seed(6753)
+
+dir.create(
+  "outputs/tables",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+n_simulations <- 999
+simulation_results <- vector("list", n_simulations)
+simulation_start <- Sys.time()
+
+for (simulation_id in seq_len(n_simulations)) {
+
+  regional_results <- vector(
+    "list",
+    nrow(regions_equal_area)
+  )
+
+  for (i in seq_len(nrow(regions_equal_area))) {
+    regional_results[[i]] <- simulate_region(i)
+  }
+
+  simulation_results[[simulation_id]] <- bind_rows(
+    regional_results
+  ) |>
+    mutate(simulation = simulation_id)
+
+  # Save progress every 25 simulations and at completion
+  if (
+    simulation_id %% 25 == 0 ||
+    simulation_id == n_simulations
+  ) {
+
+    write_csv(
+      bind_rows(simulation_results[seq_len(simulation_id)]),
+      "outputs/tables/monte_carlo_progress.csv"
+    )
+
+    elapsed_minutes <- as.numeric(
+      difftime(Sys.time(), simulation_start, units = "mins")
+    )
+
+    cat(
+      "Completed", simulation_id, "of", n_simulations,
+      "| Elapsed:", round(elapsed_minutes, 1), "minutes\n"
+    )
+  }
+}
+
+simulation_results <- bind_rows(simulation_results)
+
+write_csv(
+  simulation_results,
+  "outputs/tables/monte_carlo_999.csv"
+)
+
+# Verify that every region has 999 simulation results
+simulation_results |>
+  count(region, name = "n_simulations") |>
+  print()
+```
+
+## Are Turbines More Remote?
+
+The results differed by region.
+
+- **Inner Mongolia and Heilongjiang:** turbine locations had higher
+  population density and were closer to urban centres than the
+  simulated baseline.
+- **Jilin and Liaoning:** turbine locations had lower population
+  density and were slightly farther from urban centres.
+
+The clearest contrast was in Inner Mongolia. Its observed median
+urban distance was **61.4 km**, compared with **90.6 km** under the
+simulated baseline. Although the turbines looked remote, they were
+closer to urban centres than typical random locations in the region.
+
+All eight Holm-adjusted p-values were **0.016** under this baseline.
+However, the urban-distance differences in Jilin and Liaoning were
+only about **1.44 km** and **2.08 km**. A statistically significant
+difference is not necessarily a large one.
+
+### Results Table
+
+```{r}
+#| label: evaluate-simulations
+
+# Read saved results without rerunning the simulations
+stopifnot(file.exists("outputs/tables/monte_carlo_999.csv"))
+simulation_results <- read_csv(
+  "outputs/tables/monte_carlo_999.csv",
+  show_col_types = FALSE
+)
+
+# Calculate observed medians using polygon-based regions
+observed_results <- analysis_turbines |>
+  st_drop_geometry() |>
+  group_by(region) |>
+  summarise(
+    median_population_density = median(population_density),
+    median_urban_distance_km = median(urban_distance_km),
+    .groups = "drop"
+  ) |>
+  pivot_longer(
+    cols = starts_with("median_"),
+    names_to = "measure",
+    values_to = "observed"
+  )
+
+# Put simulated results into the same format
+simulation_long <- simulation_results |>
+  pivot_longer(
+    cols = c(
+      median_population_density,
+      median_urban_distance_km
+    ),
+    names_to = "measure",
+    values_to = "simulated"
+  ) |>
+  left_join(
+    observed_results,
+    by = c("region", "measure")
+  )
+
+# Check completeness before testing
+simulation_checks <- simulation_long |>
+  group_by(region, measure) |>
+  summarise(
+    n_simulations = n(),
+    n_unique_simulations = n_distinct(simulation),
+    all_finite = all(
+      is.finite(simulated) & is.finite(observed)
+    ),
+    .groups = "drop"
+  )
+
+stopifnot(
+  nrow(simulation_checks) == 8,
+  all(simulation_checks$n_simulations == 999),
+  all(simulation_checks$n_unique_simulations == 999),
+  all(simulation_checks$all_finite)
+)
+
+# Summarize the null distributions and calculate tail probabilities
+test_results <- simulation_long |>
+  group_by(region, measure) |>
+  summarise(
+    observed = first(observed),
+    null_median = median(simulated),
+    null_lower_95 = quantile(simulated, 0.025),
+    null_upper_95 = quantile(simulated, 0.975),
+    p_lower = (1 + sum(simulated <= first(observed))) / (n() + 1),
+    p_upper = (1 + sum(simulated >= first(observed))) / (n() + 1),
+    .groups = "drop"
+  ) |>
+  mutate(
+    difference = observed - null_median,
+    p_two_sided = pmin(1, 2 * pmin(p_lower, p_upper)),
+    p_holm = p.adjust(p_two_sided, method = "holm")
+  )
+
+test_results |>
+  transmute(
+    Region = region,
+    Measure = recode(
+      measure,
+      "median_population_density" = "Population density (people/km²)",
+      "median_urban_distance_km" = "Urban distance (km)"
+    ),
+    Observed = observed,
+    Baseline = null_median,
+    `Lower 95%` = null_lower_95,
+    `Upper 95%` = null_upper_95,
+    `Adjusted p` = p_holm
+  ) |>
+  knitr::kable(
+    digits = c(0, 0, 2, 2, 2, 2, 3),
+    caption = paste(
+      "Observed medians and simulated baseline medians.",
+      "Intervals describe the middle 95% of simulated medians;",
+      "p-values use the Holm adjustment."
+    )
+  )
+
+write_csv(
+  test_results,
+  "outputs/tables/monte_carlo_test_results.csv"
+)
+```
+
+### Observed Values and Random Baselines
+
+Triangles show the observed medians. Circles and grey intervals show
+the simulated medians and their middle 95%. These intervals describe
+the random baseline, not uncertainty intervals for the observed medians.
+
+```{r}
+#| label: fig-monte-carlo-comparison
+#| fig-width: 10
+#| fig-height: 6
+#| fig-cap: "Observed turbine medians compared with 999 simulations. Grey lines show the middle 95% of simulated medians, not confidence intervals for the observed medians."
+
+# Prepare labels and region order
+simulation_plot_data <- test_results |>
+  mutate(
+    region = factor(
+      region,
+      levels = c(
+        "Liaoning", "Jilin",
+        "Heilongjiang", "Inner Mongolia"
+      )
+    ),
+    measure_label = recode(
+      measure,
+      "median_population_density" =
+        "Population density (people/km²)",
+      "median_urban_distance_km" =
+        "Distance to urban centre (km)"
+    )
+  )
+
+# Create the comparison figure
+simulation_comparison_plot <- ggplot(
+  simulation_plot_data,
+  aes(y = region)
+) +
+  geom_segment(
+    aes(
+      x = null_lower_95,
+      xend = null_upper_95,
+      yend = region
+    ),
+    color = "grey55",
+    linewidth = 1.5
+  ) +
+  geom_point(
+    aes(x = null_median, color = "Random baseline"),
+    size = 3
+  ) +
+  geom_point(
+    aes(x = observed, color = "Observed turbines"),
+    shape = 17,
+    size = 3.5
+  ) +
+  facet_wrap(
+    ~ measure_label,
+    scales = "free_x"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Random baseline" = "#566573",
+      "Observed turbines" = "#D55E00"
+    )
+  ) +
+  labs(
+    title = "Do Turbines Occupy More Remote Locations?",
+    subtitle = "Regional medians compared with a uniform random-location baseline",
+    x = "Median value",
+    y = NULL,
+    color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+
+# Display the figure in the report
+simulation_comparison_plot
+
+# Save a high-resolution copy
+dir.create(
+  "outputs/figures",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+ggsave(
+  filename = "outputs/figures/monte_carlo_comparison.png",
+  plot = simulation_comparison_plot,
+  width = 10,
+  height = 6,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+```
+
+## Where Are Turbines Concentrated?
+
+I summarized turbine intensity using a 50 km projected grid. Counts
+were divided by each cell's actual area inside the study region and
+expressed as turbines per 1,000 km².
+
+The map shows an uneven distribution, with concentrations in parts
+of Inner Mongolia and the northeast. The highest-intensity cell
+contained **1,179 turbines in 2,500 km²**, or about **472 turbines
+per 1,000 km²**. This peak was not caused by a small clipped cell.
+The map is descriptive, rather than a statistical hotspot test.
+
+```{r}
+#| label: calculate-grid-intensity
+#| include: false
+
+# Use the same equal-area projection as the reference sampling
+study_equal_area <- st_transform(study_area, 6933)
+turbines_equal_area <- st_transform(analysis_turbines, 6933)
+
+study_outline <- st_union(study_equal_area)
+
+# Create 50 km by 50 km grid cells in projected coordinates
+grid_geometry <- st_make_grid(
+  study_outline,
+  cellsize = 50000,
+  square = TRUE
+)
+
+intensity_grid <- st_sf(
+  grid_id = seq_along(grid_geometry),
+  geometry = grid_geometry
+)
+
+# Keep only the portions inside the study region
+intensity_grid <- st_intersection(
+  intensity_grid,
+  study_outline
+)
+
+intensity_grid$area_km2 <- as.numeric(
+  units::set_units(st_area(intensity_grid), "km^2")
+)
+
+intensity_grid <- intensity_grid |>
+  filter(area_km2 > 0)
+
+# Count turbines in each clipped cell
+intensity_grid$n_turbines <- lengths(
+  st_intersects(intensity_grid, turbines_equal_area)
+)
+
+# Check that each turbine belongs to exactly one grid cell
+point_grid_matches <- st_intersects(
+  turbines_equal_area,
+  intensity_grid
+)
+
+stopifnot(
+  all(lengths(point_grid_matches) == 1),
+  sum(intensity_grid$n_turbines) == nrow(analysis_turbines)
+)
+
+# Standardize counts by the actual area inside the study region
+intensity_grid <- intensity_grid |>
+  mutate(
+    turbines_per_1000_km2 = n_turbines / area_km2 * 1000
+  )
+
+intensity_grid |>
+  st_drop_geometry() |>
+  summarise(
+    n_grid_cells = n(),
+    cells_with_turbines = sum(n_turbines > 0),
+    total_turbines = sum(n_turbines),
+    smallest_cell_km2 = min(area_km2),
+    highest_intensity = max(turbines_per_1000_km2)
+  )
+
+# Save the grid statistics
+dir.create(
+  "outputs/tables",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+write_csv(
+  st_drop_geometry(intensity_grid),
+  "outputs/tables/turbine_grid_intensity.csv"
+)
+```
+
+```{r}
+#| label: fig-turbine-intensity
+#| fig-width: 11
+#| fig-height: 7
+#| fig-cap: "Descriptive turbine intensity in a 50 km projected grid, clipped to the study region. Counts are standardized by the actual clipped cell area. The colour scale uses a square-root transformation."
+
+turbine_intensity_map <- ggplot() +
+  geom_sf(
+    data = intensity_grid,
+    aes(fill = turbines_per_1000_km2),
+    color = NA
+  ) +
+  geom_sf(
+    data = study_equal_area,
+    fill = NA,
+    color = "#596773",
+    linewidth = 0.35
+  ) +
+  scale_fill_viridis_c(
+    option = "magma",
+    direction = -1,
+    trans = "sqrt",
+    name = "Turbines per\n1,000 km²"
+  ) +
+  labs(
+    title = "Where Are Wind Turbines Concentrated?",
+    subtitle = "50 km grid · 19,493 retained turbine records first observed by 2020",
+    caption = paste(
+      "Sources: COWTD; geoBoundaries.",
+      "Boundary cells are adjusted for their clipped area."
+    )
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_line(
+      color = "grey90",
+      linewidth = 0.2
+    ),
+    legend.position = "right",
+    plot.caption = element_text(hjust = 0)
+  )
+
+# Display the map
+turbine_intensity_map
+
+# Save a high-resolution image
+dir.create(
+  "outputs/figures",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+ggsave(
+  filename = "outputs/figures/turbine_intensity_grid.png",
+  plot = turbine_intensity_map,
+  width = 11,
+  height = 7,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+```
+
+### A 3D View
+
+Column height and colour show the same turbine intensity as the
+2D map. The columns are display symbols, not actual wind-farm
+footprints. Their heights do not represent terrain or turbine height.
+Rotate the map and hover over a column to explore its values.
+
+```{r}
+#| label: prepare-3d-map
+#| include: false
+#| results: hide
+
+# Keep the same equal-area coordinates as the intensity analysis.
+occupied_grid <- intensity_grid |>
+  filter(n_turbines > 0)
+
+column_centres <- st_coordinates(
+  st_point_on_surface(st_geometry(occupied_grid))
+) / 1000
+
+map_box <- st_bbox(study_equal_area)
+map_origin <- c(
+  mean(c(map_box["xmin"], map_box["xmax"])),
+  mean(c(map_box["ymin"], map_box["ymax"]))
+) / 1000
+
+column_centres <- sweep(column_centres, 2, map_origin, "-")
+
+# Each column is an eight-vertex cuboid, drawn with twelve triangles.
+# Plotly triangle indices start at zero.
+column_faces <- rbind(
+  c(0, 1, 2), c(0, 2, 3),
+  c(4, 5, 6), c(4, 6, 7),
+  c(0, 1, 5), c(0, 5, 4),
+  c(1, 2, 6), c(1, 6, 5),
+  c(2, 3, 7), c(2, 7, 6),
+  c(3, 0, 4), c(3, 4, 7)
+)
+
+column_meshes <- vector("list", nrow(occupied_grid))
+triangle_meshes <- vector("list", nrow(occupied_grid))
+
+for (i in seq_len(nrow(occupied_grid))) {
+  x <- column_centres[i, 1]
+  y <- column_centres[i, 2]
+  height <- occupied_grid$turbines_per_1000_km2[i]
+
+  # Narrow display columns leave gaps so that individual cells are visible.
+  half_width <- 12
+  hover_label <- sprintf(
+    paste0(
+      "Grid %s<br>%s turbines<br>Area: %.1f km²",
+      "<br>Intensity: %.1f turbines / 1,000 km²"
+    ),
+    occupied_grid$grid_id[i], occupied_grid$n_turbines[i],
+    occupied_grid$area_km2[i], height
+  )
+
+  column_meshes[[i]] <- tibble(
+    x = x + c(-1, 1, 1, -1, -1, 1, 1, -1) * half_width,
+    y = y + c(-1, -1, 1, 1, -1, -1, 1, 1) * half_width,
+    z = c(rep(0, 4), rep(height, 4)),
+    intensity = rep(height, 8),
+    hover = rep(hover_label, 8)
+  )
+  triangle_meshes[[i]] <- column_faces + (i - 1) * 8
+}
+
+column_vertices <- bind_rows(column_meshes)
+column_triangles <- do.call(rbind, triangle_meshes)
+
+# Separate boundary lines with NA so unrelated rings are not connected.
+region_lines <- st_cast(
+  st_boundary(st_geometry(study_equal_area)),
+  "LINESTRING"
+)
+boundary_coordinates <- do.call(rbind, lapply(region_lines, function(line) {
+  xy <- st_coordinates(line)[, 1:2, drop = FALSE] / 1000
+  xy <- sweep(xy, 2, map_origin, "-")
+  rbind(xy, c(NA_real_, NA_real_))
+}))
+
+# Place regional labels in relatively open parts of the map.
+region_label_points <- tibble(
+  label = c("Inner Mongolia", "Heilongjiang", "Jilin", "Liaoning"),
+  lon = c(105.5, 129.5, 127.5, 123.5),
+  lat = c(43.7, 49.0, 43.3, 39.8)
+) |>
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) |>
+  st_transform(6933)
+region_label_xy <- sweep(
+  st_coordinates(region_label_points) / 1000,
+  2, map_origin, "-"
+)
+
+# Save the inputs used by the 3D display.
+write_csv(
+  st_drop_geometry(occupied_grid),
+  "outputs/tables/turbine_3d_columns.csv"
+)
+```
+
+```{r}
+#| label: fig-turbine-intensity-3d
+#| fig-cap: "3D display of the existing grid intensity estimates. Column height and colour both represent turbines per 1,000 km²; footprints are display symbols. The vertical dimension is not elevation."
+
+map_3d_background <- "#081521"
+map_3d_colours <- list(
+  c(0, "#26788D"),
+  c(0.12, "#168E9C"),
+  c(0.35, "#32D6C5"),
+  c(0.65, "#C8F08D"),
+  c(1, "#FFC96B")
+)
+
+wind_intensity_3d <- plotly::plot_ly(height = 900) |>
+  plotly::add_trace(
+    type = "scatter3d", mode = "lines",
+    x = boundary_coordinates[, 1],
+    y = boundary_coordinates[, 2],
+    z = rep(0, nrow(boundary_coordinates)),
+    line = list(color = "#80A8BE", width = 3),
+    hoverinfo = "skip", showlegend = FALSE
+  ) |>
+  plotly::add_trace(
+    type = "mesh3d",
+    x = column_vertices$x,
+    y = column_vertices$y,
+    z = column_vertices$z,
+    i = column_triangles[, 1],
+    j = column_triangles[, 2],
+    k = column_triangles[, 3],
+    intensity = column_vertices$intensity,
+    intensitymode = "vertex",
+    colorscale = map_3d_colours,
+    cmin = 0,
+    cmax = max(column_vertices$intensity),
+    text = column_vertices$hover,
+    hovertemplate = "%{text}<extra></extra>",
+    flatshading = TRUE,
+    lighting = list(ambient = 0.85, diffuse = 0.65, specular = 0.15),
+    lightposition = list(x = -1500, y = -1000, z = 2000),
+    colorbar = list(
+      title = list(text = "Turbines per<br>1,000 km²"),
+      tickfont = list(color = "#D9E8F3"),
+      len = 0.55,
+      thickness = 15,
+      outlinewidth = 0
+    ),
+    showlegend = FALSE
+  ) |>
+  plotly::add_trace(
+    type = "scatter3d", mode = "text",
+    x = region_label_xy[, 1], y = region_label_xy[, 2],
+    z = rep(8, nrow(region_label_points)),
+    text = region_label_points$label,
+    textfont = list(color = "#C6DFE9", size = 14),
+    hoverinfo = "skip", showlegend = FALSE
+  ) |>
+  plotly::layout(
+    title = list(
+      text = paste0(
+        "<b>WHERE THE WIND BLOWS</b><br>",
+        "<sup>Wind turbine intensity across northern and northeastern China</sup>"
+      ),
+      x = 0.04,
+      font = list(size = 27, color = "#F3F7FA")
+    ),
+    paper_bgcolor = map_3d_background,
+    plot_bgcolor = map_3d_background,
+    font = list(family = "Arial", color = "#D9E8F3"),
+    margin = list(l = 20, r = 85, t = 105, b = 80),
+    scene = list(
+      bgcolor = map_3d_background,
+      xaxis = list(visible = FALSE),
+      yaxis = list(visible = FALSE),
+      zaxis = list(
+        visible = FALSE,
+        range = c(0, max(column_vertices$intensity) * 1.08)
+      ),
+      aspectmode = "manual",
+      aspectratio = list(x = 2.4, y = 1.25, z = 0.65),
+      camera = list(
+        eye = list(x = 0.2, y = -1.2, z = 1.25),
+        center = list(x = 0, y = 0, z = -0.25),
+        projection = list(type = "perspective")
+      ),
+      dragmode = "orbit"
+    ),
+    annotations = list(list(
+      x = 0.02, y = -0.08, xref = "paper", yref = "paper",
+      xanchor = "left", showarrow = FALSE,
+      text = paste0(
+        "19,493 retained turbines  ·  First observed by 2020  ·  50 km projected grid",
+        "<br>Height = turbine intensity, not terrain. Sources: COWTD; geoBoundaries."
+      ),
+      font = list(size = 12, color = "#A8BECE"),
+      align = "left"
+    ))
+  ) |>
+  plotly::config(
+    displaylogo = FALSE,
+    scrollZoom = TRUE,
+    toImageButtonOptions = list(
+      format = "png", filename = "wind_turbine_intensity_3d",
+      width = 1800, height = 1100, scale = 2
+    )
+  )
+
+wind_intensity_3d
+
+htmlwidgets::saveWidget(
+  wind_intensity_3d,
+  "outputs/maps/wind_turbine_intensity_3d.html",
+  selfcontained = FALSE,
+  libdir = "wind_turbine_intensity_3d_files",
+  background = map_3d_background
+)
+```
+
+```{r}
+#| label: save-3d-preview
+#| include: false
+
+# Export a PNG with an isolated headless Chrome session on this Mac.
+# No personal browser profile is opened or modified.
+chrome_binary <- "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+if (file.exists(chrome_binary)) {
+  chrome_profile <- tempfile("wind-map-preview-")
+  preview_png <- file.path(
+    getwd(), "outputs/figures/wind_turbine_intensity_3d.png"
+  )
+  preview_html <- normalizePath(
+    "outputs/maps/wind_turbine_intensity_3d.html",
+    mustWork = TRUE
+  )
+  chrome_log <- tempfile("wind-map-chrome-", fileext = ".log")
+
+  screenshot_status <- system2(
+    chrome_binary,
+    args = c(
+      "--headless", "--no-first-run", "--no-default-browser-check",
+      "--enable-unsafe-swiftshader", "--use-angle=swiftshader",
+      "--hide-scrollbars", "--allow-file-access-from-files",
+      "--window-size=1800,920", "--force-device-scale-factor=2",
+      "--virtual-time-budget=15000",
+      shQuote(paste0("--user-data-dir=", chrome_profile)),
+      shQuote(paste0("--screenshot=", preview_png)),
+      shQuote(paste0("file://", URLencode(preview_html)))
+    ),
+    stdout = chrome_log,
+    stderr = chrome_log,
+    timeout = 90
+  )
+
+  if (screenshot_status != 0 || !file.exists(preview_png)) {
+    stop("The 3D HTML was saved, but the PNG export failed. Check: ", chrome_log)
+  }
+} else {
+  warning("3D HTML saved. Automatic PNG export requires Google Chrome on this Mac.")
+}
+```
+
+## Explore Individual Turbines
+
+Zoom in and click a turbine to see its region, population density,
+and distance to the nearest urban centre. Orange polygons show urban
+centres intersecting the study region; the distance calculations also
+consider centres outside it.
+
+```{r}
+#| label: interactive-turbine-map
+
+library(leaflet)
+
+# Prepare regional boundaries
+map_regions <- st_transform(
+  region_boundaries,
+  4326
+)
+
+# Prepare turbine locations
+map_turbines <- analysis_turbines |>
+  st_transform(4326) |>
+  select(
+    turbine_id,
+    region,
+    population_density,
+    urban_distance_km
+  )
+
+# Select urban polygons for display
+map_urban <- urban_centres_clean |>
+  st_transform(4326) |>
+  st_filter(
+    st_union(map_regions),
+    .predicate = st_intersects
+  )
+
+# Create pop-up text for each turbine
+map_turbines$popup_text <- sprintf(
+  paste0(
+    "<b>Turbine ID:</b> %s",
+    "<br><b>Region:</b> %s",
+    "<br><b>Population density:</b> %.1f people/km²",
+    "<br><b>Distance to urban centre:</b> %.1f km"
+  ),
+  map_turbines$turbine_id,
+  map_turbines$region,
+  map_turbines$population_density,
+  map_turbines$urban_distance_km
+)
+
+# Get the map extent
+map_extent <- st_bbox(map_regions)
+
+# Create the complete interactive map
+interactive_turbine_map <- leaflet(
+  options = leafletOptions(
+    preferCanvas = TRUE
+  ),
+  height = 650
+) |>
+  addProviderTiles(
+    providers$CartoDB.Positron
+  ) |>
+  addPolygons(
+    data = map_regions,
+    group = "Study regions",
+    color = "#52616B",
+    weight = 2,
+    fill = FALSE,
+    label = ~region
+  ) |>
+  addPolygons(
+    data = map_urban,
+    group = "Urban centres",
+    color = "#D55E00",
+    weight = 1,
+    fillColor = "#D55E00",
+    fillOpacity = 0.35,
+    popup = "2020 urban centre polygon"
+  ) |>
+  addCircleMarkers(
+    data = map_turbines,
+    group = "Wind turbines",
+    radius = 2,
+    stroke = FALSE,
+    fillColor = "#087E8B",
+    fillOpacity = 0.65,
+    popup = ~popup_text
+  ) |>
+  addLayersControl(
+    overlayGroups = c(
+      "Study regions",
+      "Urban centres",
+      "Wind turbines"
+    ),
+    options = layersControlOptions(
+      collapsed = FALSE
+    )
+  ) |>
+  addLegend(
+    position = "bottomright",
+    colors = c("#087E8B", "#D55E00"),
+    labels = c(
+      "Wind turbine",
+      "Urban centre"
+    ),
+    opacity = 0.8,
+    title = "Map layers"
+  ) |>
+  addScaleBar(
+    position = "bottomleft"
+  ) |>
+  fitBounds(
+    lng1 = unname(map_extent["xmin"]),
+    lat1 = unname(map_extent["ymin"]),
+    lng2 = unname(map_extent["xmax"]),
+    lat2 = unname(map_extent["ymax"])
+  )
+
+# Display the map
+interactive_turbine_map
+
+# Create the output folder
+dir.create(
+  "outputs/maps",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Save the interactive map and its supporting files
+htmlwidgets::saveWidget(
+  widget = interactive_turbine_map,
+  file = "outputs/maps/wind_turbine_interactive.html",
+  selfcontained = FALSE,
+  libdir = "wind_turbine_interactive_files"
+)
+
+cat(
+  "Map saved to outputs/maps/wind_turbine_interactive.html\n"
+)
+```
+
+## Limitations and Next Steps
+
+My random baseline does not account for wind resources, terrain,
+land use, or clustering within wind farms. The tests show differences
+from this baseline, not a complete explanation of turbine locations.
+
+The first-observed year is not necessarily the installation year.
+Population values describe the turbine's grid cell, and urban
+centres do not include every town or village. Selection by original
+province labels may also omit turbines inside the study region
+that were labelled as belonging to another province.
+
+A useful next step would be to add wind and terrain data, compare
+grid sizes, and use simulations that account for wind-farm clustering.
+
+## Conclusion
+
+My initial hypothesis was supported in direction in Jilin and
+Liaoning, but reversed in Inner Mongolia and Heilongjiang.
+**An apparently remote location is not always more remote than
+its surrounding region.** These findings do not show that turbines
+cause population decline or prevent future development.
+
+## Data Sources
+
+- [COWTD](https://doi.org/10.6084/m9.figshare.31939614):
+  turbine coordinates and first-observed years.
+- [WorldPop 2020](https://data.worldpop.org/GIS/Population/Global_2000_2020_1km_UNadj/2020/CHN/):
+  UN-adjusted population counts, aggregated to nominal 1 km cells.
+- [GHSL Urban Centres 2020, R2023A](https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/GHSL/GHS_SMOD_GLOBE_R2023A/GHS_SMOD_E2020_GLOBE_R2023A_54009_1000/V1-0/GHS_SMOD_E2020_GLOBE_R2023A_54009_1000_UC_V1_0.zip):
+  urban settlement polygons.
+- [geoBoundaries CHN ADM1](https://www.geoboundaries.org/api/current/gbOpen/CHN/ADM1/):
+  provincial boundaries.
